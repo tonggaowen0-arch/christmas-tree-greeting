@@ -477,7 +477,7 @@
 
   <div class="toast" id="toast"></div>
 
-  <div class="hint" id="hint">拖拽旋转 · 双指/滚轮缩放 · 双击星光散开 · 上传照片会飘落成流星，点开可保存/分享 · 开手势后手掌对准照片，那张会凸起放大</div>
+  <div class="hint" id="hint">拖拽旋转 · 双指/滚轮缩放 · 上传照片会保存到本机并飘落成流星 ·「保存分享」可生成跨设备相册链接</div>
 
   <div class="greeting" id="greetingBox">
     <div class="greeting-text" id="greetingText">叶欣圣诞快乐</div>
@@ -491,6 +491,7 @@
 
   <div class="controls">
     <button class="btn" id="btnUploadPhoto" type="button">📷 上传照片</button>
+    <button class="btn" id="btnSaveAlbum" type="button">🔗 保存分享</button>
     <button class="btn active" id="btnPhotoRain" type="button">🌠 照片飘落</button>
     <button class="btn" id="btnUploadMusic" type="button">🎵 添加音乐</button>
     <button class="btn" id="btnToggleMusic" type="button">▶ 播放音乐</button>
@@ -1444,16 +1445,21 @@
         return "jpg";
       }
 
-      function currentPhotoFile() {
+      async function currentPhotoFile() {
         const p = photos[currentPhotoIndex];
         if (!p) return null;
-        const blob = dataURLToBlob(p.src);
+        const blob = p.blob || (p.src.startsWith("data:")
+          ? dataURLToBlob(p.src)
+          : await fetch(p.src).then((response) => {
+              if (!response.ok) throw new Error("无法读取照片");
+              return response.blob();
+            }));
         const name = "christmas-photo-" + (currentPhotoIndex + 1) + "." + extFromMime(blob.type);
         return { blob, name, file: new File([blob], name, { type: blob.type }) };
       }
 
-      function downloadPhoto() {
-        const info = currentPhotoFile();
+      async function downloadPhoto() {
+        const info = await currentPhotoFile();
         if (!info) return;
         const url = URL.createObjectURL(info.blob);
         const a = document.createElement("a");
@@ -1473,7 +1479,7 @@
 
       lightboxShare.addEventListener("click", async (e) => {
         e.stopPropagation();
-        const info = currentPhotoFile();
+        const info = await currentPhotoFile();
         if (!info) return;
         try {
           if (navigator.canShare && navigator.canShare({ files: [info.file] })) {
@@ -1488,8 +1494,139 @@
         toast("当前浏览器不支持直接分享，已保存原图");
       });
 
-      // ================== 照片上传 ==================
+      // ================== 照片上传与本机持久保存 ==================
+      const PHOTO_DB_NAME = "ye-xin-christmas-photos";
+      const PHOTO_STORE_NAME = "photos";
+      let photoDbPromise = null;
+
+      function openPhotoDb() {
+        if (!("indexedDB" in window)) return Promise.reject(new Error("此浏览器不支持照片持久保存"));
+        if (photoDbPromise) return photoDbPromise;
+        photoDbPromise = new Promise((resolve, reject) => {
+          const request = indexedDB.open(PHOTO_DB_NAME, 1);
+          request.onupgradeneeded = () => {
+            const db = request.result;
+            if (!db.objectStoreNames.contains(PHOTO_STORE_NAME)) {
+              db.createObjectStore(PHOTO_STORE_NAME, { keyPath: "id", autoIncrement: true });
+            }
+          };
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error || new Error("无法打开本机照片库"));
+        });
+        return photoDbPromise;
+      }
+
+      async function savePhotoLocally(file) {
+        const db = await openPhotoDb();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(PHOTO_STORE_NAME, "readwrite");
+          tx.objectStore(PHOTO_STORE_NAME).add({ name: file.name, type: file.type, blob: file, createdAt: Date.now() });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error("照片保存失败"));
+          tx.onabort = () => reject(tx.error || new Error("照片保存失败"));
+        });
+      }
+
+      async function restoreSavedPhotos() {
+        try {
+          const db = await openPhotoDb();
+          const records = await new Promise((resolve, reject) => {
+            const tx = db.transaction(PHOTO_STORE_NAME, "readonly");
+            const request = tx.objectStore(PHOTO_STORE_NAME).getAll();
+            request.onsuccess = () => resolve(request.result || []);
+            request.onerror = () => reject(request.error || new Error("无法读取本机照片库"));
+          });
+          records.forEach((record) => {
+            if (!record.blob) return;
+            const src = URL.createObjectURL(record.blob);
+            const img = new Image();
+            img.onload = () => {
+              photos.push({ img, src, blob: record.blob, h: 0.5, theta: 0, bobPhase: 0 });
+              layoutPhotos();
+              if (rainPhotos.length === 0) resetRain();
+            };
+            img.src = src;
+          });
+        } catch (err) {
+          console.warn("本机照片恢复失败：", err);
+          toast("本机照片无法恢复，请检查浏览器存储权限");
+        }
+      }
+
       const photoInput = document.getElementById("photoInput");
+      const ALBUM_API_URL = "https://mqizvuoibwelpxblgaog.supabase.co/functions/v1/albums";
+      const sharedAlbumId = new URLSearchParams(location.search).get("album");
+      if (!sharedAlbumId) restoreSavedPhotos();
+
+      async function loadSharedAlbum(albumId) {
+        if (!ALBUM_API_URL) {
+          toast("相册服务尚未配置");
+          return;
+        }
+        try {
+          const response = await fetch(`${ALBUM_API_URL}?id=${encodeURIComponent(albumId)}`);
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || "相册读取失败");
+          photos.length = 0;
+          result.photos.forEach((photo) => {
+            const img = new Image();
+            img.onload = () => {
+              photos.push({ img, src: photo.url, h: 0.5, theta: 0, bobPhase: 0 });
+              layoutPhotos();
+              if (rainPhotos.length === 0) resetRain();
+            };
+            img.src = photo.url;
+          });
+          toast(`已打开共享相册（${result.photos.length} 张）`);
+        } catch (err) {
+          console.error("相册加载失败：", err);
+          toast("相册暂时无法打开");
+        }
+      }
+
+      document.getElementById("btnSaveAlbum").addEventListener("click", async () => {
+        if (!ALBUM_API_URL) {
+          toast("相册服务尚未配置");
+          return;
+        }
+        if (photos.length === 0) {
+          toast("请先上传照片，再保存分享");
+          return;
+        }
+        if (photos.length > 12) {
+          toast("每个相册最多保存 12 张，请先减少照片数量");
+          return;
+        }
+        const form = new FormData();
+        for (let i = 0; i < photos.length; i++) {
+          const photo = photos[i];
+          const blob = photo.blob || await fetch(photo.src).then((response) => response.blob());
+          form.append("photos", blob, `photo-${i + 1}.${extFromMime(blob.type)}`);
+        }
+        try {
+          toast("正在保存照片并生成相册链接…", 6000);
+          const response = await fetch(ALBUM_API_URL, { method: "POST", body: form });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || "相册保存失败");
+          const shareUrl = new URL(location.href);
+          shareUrl.search = `?album=${encodeURIComponent(result.id)}`;
+          if (navigator.share) {
+            try {
+              await navigator.share({ title: "叶欣圣诞快乐 · 照片相册", url: shareUrl.href });
+              return;
+            } catch (shareError) {
+              if (shareError && shareError.name === "AbortError") return;
+            }
+          }
+          await navigator.clipboard.writeText(shareUrl.href);
+          toast("相册已保存，链接已复制，可发给朋友");
+        } catch (err) {
+          console.error("相册保存失败：", err);
+          toast(err.message || "相册保存失败");
+        }
+      });
+
+      if (sharedAlbumId) loadSharedAlbum(sharedAlbumId);
       document.getElementById("btnUploadPhoto").addEventListener("click", () => {
         photoInput.click();
       });
@@ -1497,18 +1634,22 @@
       photoInput.addEventListener("change", (e) => {
         const files = Array.from(e.target.files || []);
         if (!files.length) return;
-        files.forEach((file) => {
-          const reader = new FileReader();
-          reader.onload = (ev) => {
+        files.forEach(async (file) => {
+          try {
+            await savePhotoLocally(file);
+            const src = URL.createObjectURL(file);
             const img = new Image();
             img.onload = () => {
-              photos.push({ img, src: ev.target.result, h: 0.5, theta: 0, bobPhase: 0 });
+              photos.push({ img, src, blob: file, h: 0.5, theta: 0, bobPhase: 0 });
               layoutPhotos();
               if (rainPhotos.length === 0) resetRain();
             };
-            img.src = ev.target.result;
-          };
-          reader.readAsDataURL(file);
+            img.onerror = () => toast("照片读取失败，请重试");
+            img.src = src;
+          } catch (err) {
+            console.error("照片持久保存失败：", err);
+            toast("照片未能保存到本机，请检查浏览器存储空间");
+          }
         });
         photoInput.value = "";
       });
